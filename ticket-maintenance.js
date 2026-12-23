@@ -81,7 +81,21 @@ async function audit(bucket, ref) {
   const all = new Set(files.map(f => f.name));
   for (const [id, row] of Object.entries(rows)) {
     const info = inspectRow(row, bucket.name);
-    if (!info) { stats.invalid++; continue; }
+    if (!info) {
+      stats.invalid++;
+      const fileMatches = files.filter(f=>f.name.endsWith('/' + id + '.jpg'));
+      const links = linkKeys.filter(k=>row?.[k]);
+      const candidates = fileMatches.filter(f=>row?.driverUid && f.name.split('/')[2] === row.driverUid);
+      stats.issue = {
+        hasPath: !!row?.storagePath, linkFields:links.length,
+        hasOtherUrl: /https?:\/\//.test(JSON.stringify(row)),
+        hasRecord: !!(row?.ticketId || row?.driverUid || row?.deliveryId),
+        hasOcr: !!row?.ocr, numberId: /^\d+$/.test(id), fileMatches:fileMatches.length,
+        ownerMatches:candidates.length, sameTicketId: row?.ticketId === id,
+        totalFields: Object.keys(row || {}).length
+      };
+      continue;
+    }
     if (!all.has(info.path)) { stats.missing++; continue; }
     const photo = photos.get(info.path);
     if (!photo) continue;
@@ -98,6 +112,7 @@ async function audit(bucket, ref) {
       refs.map(({id,info})=>[id,info.fields])]));
   }
   stats.inventory = hash.digest('hex').slice(0,24);
+  stats.sizeMB = Math.ceil(items.reduce((n,p)=>n+Number(p.meta.size),0)/1000000);
   await pool(items, async ({meta}) => {
     try {
       if (await readable(bucket.file(meta.name))) { stats.readable++; return; }
