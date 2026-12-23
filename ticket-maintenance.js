@@ -166,23 +166,35 @@ async function retire(photo, bucket, ref) {
   }
 }
 
-async function verifyArchive(bucket, items) {
+async function verifyArchive(bucket, items, log) {
   const {getDownloadURL} = require('firebase-admin/storage');
+  const report = {full:0, sizeMismatch:0, readErrors:0, noLink:0, hasLink:0,
+    linkCheckErrors:0, currentTokens:0, metadataErrors:0, changed:0};
   await pool(items, async ({meta}) => {
     const file = bucket.file(meta.name);
-    let size = 0;
-    for await (const part of file.createReadStream({validation:'crc32c'})) size += part.length;
-    ensure(size > 0 && size === Number(meta.size));
-    // Check the Firebase access layer too. Do not log or use a returned URL.
+    try {
+      let size = 0;
+      for await (const part of file.createReadStream({validation:'crc32c'})) size += part.length;
+      if (size > 0 && size === Number(meta.size)) report.full++;
+      else report.sizeMismatch++;
+    } catch { report.readErrors++; }
     try {
       await getDownloadURL(file);
+      report.hasLink++;
     } catch (e) {
-      if (e?.code === 'storage/no-download-token') return;
-      throw e;
+      if (e?.code === 'storage/no-download-token') report.noLink++;
+      else report.linkCheckErrors++;
     }
-    ensure(false);
+    try {
+      const [now] = await file.getMetadata();
+      report.currentTokens += tokens(now).length;
+      if (!isDeepStrictEqual(identity(now),identity(meta))) report.changed++;
+    } catch { report.metadataErrors++; }
   });
-  return items.length;
+  log('Ticket verification ' + JSON.stringify(report));
+  ensure(report.full===items.length && report.noLink===items.length && !report.currentTokens &&
+    !report.metadataErrors && !report.changed);
+  return report.full;
 }
 
 async function runTicketMaintenance(admin, project, mode, log = console.log, verify = verifyArchive) {
@@ -192,7 +204,10 @@ async function runTicketMaintenance(admin, project, mode, log = console.log, ver
   const ref = admin.database().ref('scaleTicketsMetadata');
   const inventory = await audit(bucket,ref);
   log('Ticket audit ' + publicSummary(inventory));
-  if (mode === 'audit') return;
+  if (mode === 'audit') {
+    if (inventory.stats.tokens === 0) await verify(bucket,inventory.items,log);
+    return;
+  }
   const {stats,items} = inventory;
   ensure(mode === 'retire:' + stats.inventory && !stats.unexpected && !stats.invalid &&
     !stats.missing && !stats.unreadable && stats.readable === items.length);
@@ -208,7 +223,7 @@ async function runTicketMaintenance(admin, project, mode, log = console.log, ver
   ensure(final.stats.tokens === 0 && !final.stats.oldLinks && !final.stats.needPath &&
     !final.stats.unreadable && !final.stats.invalid && !final.stats.missing &&
     final.stats.readable === stats.readable && stats.linked === final.stats.linked);
-  const checked = await verify(bucket, final.items);
+  const checked = await verify(bucket, final.items, log);
   ensure(checked === stats.readable);
   log('Ticket full reads and link checks: ' + checked);
   log('Ticket cleanup verified: ' + count);
