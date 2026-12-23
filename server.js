@@ -82,6 +82,23 @@ app.get('/ticket-aliases', requireDispatch, (_req, res) => {
   }
 });
 
+// Historical photos without a corresponding ticket stay out of the reporting
+// and OCR workflows. Only dispatch can list them, never anonymous customers.
+app.get('/tickets/archive', requireDispatch, async (_req, res) => {
+  try {
+    const bucket = admin.storage().bucket(process.env.FB_STORAGE_BUCKET || FB_PROJECT_ID + '.firebasestorage.app');
+    const [entries, snapshot] = await Promise.all([
+      bucket.getFiles({prefix:'scaleTickets/'}),
+      admin.database().ref('scaleTicketsMetadata').once('value')
+    ]);
+    const {archivePhotos} = require('./ticket-maintenance');
+    const photos = archivePhotos(entries[0], snapshot.val(), bucket.name);
+    res.json({photos});
+  } catch {
+    res.sendStatus(503);
+  }
+});
+
 // Resolve photos from the private bucket, never from a user-supplied URL.
 app.get('/tickets/:year/:uid/:photo', requireDispatch, async (req, res) => {
   const {year, uid, photo} = req.params;

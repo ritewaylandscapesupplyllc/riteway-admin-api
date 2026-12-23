@@ -34,6 +34,14 @@ function inspectRow(row, bucket) {
   return {path: [...paths][0], fields};
 }
 
+function archivePhotos(files, records, bucket) {
+  const linked = new Set(Object.values(records || {}).map(row => inspectRow(row, bucket)?.path));
+  return files.filter(file => pathPattern.test(file.name) && !linked.has(file.name) &&
+    Date.parse(file.metadata.timeCreated) < archiveBefore)
+    .map(file => ({storagePath:file.name, createdAtISO:file.metadata.timeCreated}))
+    .sort((a,b)=>Date.parse(b.createdAtISO)-Date.parse(a.createdAtISO));
+}
+
 async function readable(file) {
   const [b] = await file.download({start: 0, end: 15, validation: false});
   const tag = b.toString('latin1', 4, 12);
@@ -80,22 +88,15 @@ async function audit(bucket, ref) {
   }
   const all = new Set(files.map(f => f.name));
   for (const [id, row] of Object.entries(rows)) {
-    const info = inspectRow(row, bucket.name);
-    if (!info) {
-      stats.invalid++;
-      const fileMatches = files.filter(f=>f.name.endsWith('/' + id + '.jpg'));
-      const links = linkKeys.filter(k=>row?.[k]);
-      const candidates = fileMatches.filter(f=>row?.driverUid && f.name.split('/')[2] === row.driverUid);
-      stats.issue = {
-        hasPath: !!row?.storagePath, linkFields:links.length,
-        hasOtherUrl: /https?:\/\//.test(JSON.stringify(row)),
-        hasRecord: !!(row?.ticketId || row?.driverUid || row?.deliveryId),
-        hasOcr: !!row?.ocr, numberId: /^\d+$/.test(id), fileMatches:fileMatches.length,
-        ownerMatches:candidates.length, sameTicketId: row?.ticketId === id,
-        totalFields: Object.keys(row || {}).length
-      };
-      continue;
+    let info = inspectRow(row, bucket.name);
+    // A legacy OCR-only update sometimes left a row with exactly one field.
+    // Recover only a unique internal numeric ID with no competing reference.
+    if (!info && /^\d+$/.test(id) && row?.ocr && Object.keys(row).length === 1 &&
+        !/https?:\/\//.test(JSON.stringify(row))) {
+      const match = [...photos.keys()].filter(p=>p.endsWith('/' + id + '.jpg'));
+      if (match.length === 1) info = {path:match[0],fields:[],recovered:true};
     }
+    if (!info) { stats.invalid++; continue; }
     if (!all.has(info.path)) { stats.missing++; continue; }
     const photo = photos.get(info.path);
     if (!photo) continue;
@@ -108,6 +109,7 @@ async function audit(bucket, ref) {
   const hash = createHash('sha256');
   for (const {meta,rows:refs} of items) {
     if (!refs.length) stats.standalone++;
+    if (refs.length > 1 && refs.some(r=>r.info.recovered)) stats.invalid++;
     hash.update(JSON.stringify([meta.name,meta.generation,meta.metageneration,
       refs.map(({id,info})=>[id,info.fields])]));
   }
@@ -129,13 +131,16 @@ async function retire(photo, bucket, ref) {
   const [before] = await file.getMetadata();
   ensure(before.metageneration === meta.metageneration &&
     isDeepStrictEqual(identity(meta),identity(before)) && await readable(file));
-  for (const {id,row} of rows) {
+  for (const {id,row,info} of rows) {
     if (row.storagePath) continue;
     // RTDB can initially supply null when the local cache is cold. A null
     // no-op can only commit against an absent row; otherwise RTDB retries.
     const result = await ref.child(id).transaction(current => {
       if (current === null) return null;
-      return isDeepStrictEqual(current, row) ? {...current, storagePath:meta.name} : undefined;
+      if (!isDeepStrictEqual(current, row)) return;
+      const fixed = {...current, storagePath:meta.name};
+      if (info.recovered) fixed.createdAtISO = meta.timeCreated;
+      return fixed;
     });
     ensure(result.committed && result.snapshot.val()?.storagePath === meta.name);
   }
@@ -161,7 +166,26 @@ async function retire(photo, bucket, ref) {
   }
 }
 
-async function runTicketMaintenance(admin, project, mode, log = console.log) {
+async function verifyArchive(bucket, items) {
+  const {getDownloadURL} = require('firebase-admin/storage');
+  await pool(items, async ({meta}) => {
+    const file = bucket.file(meta.name);
+    let size = 0;
+    for await (const part of file.createReadStream({validation:'crc32c'})) size += part.length;
+    ensure(size > 0 && size === Number(meta.size));
+    // Check the Firebase access layer too. Do not log or use a returned URL.
+    try {
+      await getDownloadURL(file);
+    } catch (e) {
+      if (e?.code === 'storage/no-download-token') return;
+      throw e;
+    }
+    ensure(false);
+  });
+  return items.length;
+}
+
+async function runTicketMaintenance(admin, project, mode, log = console.log, verify = verifyArchive) {
   ensure(project === 'ritewaytracking-3e9d0' && !process.env.FB_STORAGE_BUCKET);
   ensure(mode === 'audit' || /^retire:[a-f0-9]{24}$/.test(mode));
   const bucket = admin.storage().bucket(project + '.firebasestorage.app');
@@ -184,7 +208,10 @@ async function runTicketMaintenance(admin, project, mode, log = console.log) {
   ensure(final.stats.tokens === 0 && !final.stats.oldLinks && !final.stats.needPath &&
     !final.stats.unreadable && !final.stats.invalid && !final.stats.missing &&
     final.stats.readable === stats.readable && stats.linked === final.stats.linked);
+  const checked = await verify(bucket, final.items);
+  ensure(checked === stats.readable);
+  log('Ticket full reads and link checks: ' + checked);
   log('Ticket cleanup verified: ' + count);
 }
 
-module.exports = {runTicketMaintenance, audit, retire, inspectRow};
+module.exports = {runTicketMaintenance, audit, retire, inspectRow, archivePhotos};
