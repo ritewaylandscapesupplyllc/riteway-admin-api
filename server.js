@@ -4,24 +4,20 @@ const cors = require('cors');
 const admin = require('firebase-admin');
 
 // --- Load config from environment variables ---
-const {
-  FB_PROJECT_ID,
-  FB_CLIENT_EMAIL,
-  FB_PRIVATE_KEY,
-  FB_DATABASE_URL,
-  ADMIN_API_KEY,
-} = process.env;
+const FB_PROJECT_ID = process.env.FB_PROJECT_ID;
+const FB_CLIENT_EMAIL = process.env.FB_CLIENT_EMAIL;
+const FB_PRIVATE_KEY = process.env.FB_PRIVATE_KEY;
+const FB_DATABASE_URL = process.env.FB_DATABASE_URL;
 
 if (
   !FB_PROJECT_ID ||
   !FB_CLIENT_EMAIL ||
   !FB_PRIVATE_KEY ||
-  !FB_DATABASE_URL ||
-  !ADMIN_API_KEY
+  !FB_DATABASE_URL
 ) {
   console.error('Missing one or more required environment variables.');
   console.error(
-    'Required: FB_PROJECT_ID, FB_CLIENT_EMAIL, FB_PRIVATE_KEY, FB_DATABASE_URL, ADMIN_API_KEY'
+    'Required: FB_PROJECT_ID, FB_CLIENT_EMAIL, FB_PRIVATE_KEY, FB_DATABASE_URL'
   );
   process.exit(1);
 }
@@ -41,28 +37,76 @@ admin.initializeApp({
 
 // --- Express app ---
 const app = express();
-app.use(cors()); // allow calls from your dashboard pages (GitHub Pages)
-app.use(express.json());
+app.disable('x-powered-by');
+// Only set after verifying the length of the trusted proxy chain on the host.
+if (/^[1-9]$/.test(process.env.TRUSTED_PROXY_HOPS || '')) {
+  app.set('trust proxy', Number(process.env.TRUSTED_PROXY_HOPS));
+}
+app.use(cors({origin: 'https://ritewaylandscapesupplyllc.github.io'}));
+app.use(express.json({limit: '16kb'}));
+app.use((err, _req, res, _next) => {
+  res.status(err.status === 413 ? 413 : 400).json({error: 'Invalid request body'});
+});
 
 // Simple health check
 app.get('/', (req, res) => {
   res.send('OK');
 });
 
-// Middleware: require admin API key
-function requireAdminKey(req, res, next) {
-  const key = req.headers['x-admin-api-key'] || req.query.key;
-  if (!key || key !== ADMIN_API_KEY) {
-    return res.status(401).json({ error: 'Unauthorized' });
+// The staff-only API must verify identity and role on every request.
+const { installTracker } = require('./tracker');
+installTracker(app, admin.database());
+
+async function requireDispatch(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  const bearer = /^Bearer ([^\s]+)$/i.exec(req.get('Authorization') || '');
+  if (!bearer) return res.status(401).json({ error: 'Sign in required' });
+  try {
+    const identity = await admin.auth().verifyIdToken(bearer[1], true);
+    if (identity.role !== 'dispatch') return res.status(403).json({ error: 'Dispatch only' });
+    req.dispatchUid = identity.uid;
+  } catch {
+    return res.status(401).json({ error: 'Sign in required' });
   }
-  next();
+  return next();
 }
+
+// Private OCR configuration must not be checked into either public repository.
+app.get('/ticket-aliases', requireDispatch, (_req, res) => {
+  try {
+    const aliases = JSON.parse(process.env.TICKET_ALIASES_JSON || '[]');
+    if (!Array.isArray(aliases)) throw new Error();
+    res.json(aliases);
+  } catch {
+    res.sendStatus(503);
+  }
+});
+
+// Resolve photos from the private bucket, never from a user-supplied URL.
+app.get('/tickets/:year/:uid/:photo', requireDispatch, async (req, res) => {
+  const {year, uid, photo} = req.params;
+  if (!/^\d{4}$/.test(year) || !/^[\w-]{1,128}$/.test(uid) || !/^\d+\.jpg$/.test(photo)) {
+    return res.sendStatus(400);
+  }
+  try {
+    const bucket = admin.storage().bucket(process.env.FB_STORAGE_BUCKET || FB_PROJECT_ID + '.firebasestorage.app');
+    const file = bucket.file('scaleTickets/' + year + '/' + uid + '/' + photo);
+    res.set('Content-Type', 'application/octet-stream');
+    res.set('X-Content-Type-Options', 'nosniff');
+    file.createReadStream().on('error', () => {
+      if (!res.headersSent) res.status(404).end();
+      else res.destroy();
+    }).pipe(res);
+  } catch {
+    res.sendStatus(503);
+  }
+});
 
 // -------------------------------------------------------------------
 // DRIVERS LIST
-// GET /drivers  -> list all Firebase Auth users
+// GET /drivers -> provisioned drivers
 // -------------------------------------------------------------------
-app.get('/drivers', requireAdminKey, async (req, res) => {
+app.get('/drivers', requireDispatch, async (req, res) => {
   try {
     const users = [];
     let nextPageToken;
@@ -70,6 +114,7 @@ app.get('/drivers', requireAdminKey, async (req, res) => {
     do {
       const result = await admin.auth().listUsers(1000, nextPageToken);
       result.users.forEach((u) => {
+        if (!['driver', 'dispatch'].includes(u.customClaims?.role)) return;
         users.push({
           uid: u.uid,
           email: u.email,
@@ -94,7 +139,7 @@ app.get('/drivers', requireAdminKey, async (req, res) => {
 // SINGLE DRIVER
 // GET /drivers/:uid -> details for one driver
 // -------------------------------------------------------------------
-app.get('/drivers/:uid', requireAdminKey, async (req, res) => {
+app.get('/drivers/:uid', requireDispatch, async (req, res) => {
   try {
     const u = await admin.auth().getUser(req.params.uid);
     res.json({
@@ -118,8 +163,12 @@ app.get('/drivers/:uid', requireAdminKey, async (req, res) => {
 // DELETE DRIVER
 // DELETE /drivers/:uid  -> delete a driver
 // -------------------------------------------------------------------
-app.delete('/drivers/:uid', requireAdminKey, async (req, res) => {
+app.delete('/drivers/:uid', requireDispatch, async (req, res) => {
   try {
+    const target = await admin.auth().getUser(req.params.uid);
+    if (target.uid === req.dispatchUid || target.customClaims?.role !== 'driver') {
+      return res.status(403).json({ error: 'Use the Firebase console to manage dispatch accounts' });
+    }
     await admin.auth().deleteUser(req.params.uid);
     res.json({ ok: true });
   } catch (err) {
@@ -132,9 +181,8 @@ app.delete('/drivers/:uid', requireAdminKey, async (req, res) => {
 // DRIVER LOADS (placeholder for now)
 // GET /driver-loads/:uid -> list of loads for that driver
 // -------------------------------------------------------------------
-app.get('/driver-loads/:uid', requireAdminKey, async (req, res) => {
+app.get('/driver-loads/:uid', requireDispatch, async (req, res) => {
   try {
-    const uid = req.params.uid;
     const db = admin.database();
 
     // For now, we just scan deliveries and check a couple of possible fields.
@@ -164,6 +212,20 @@ app.get('/driver-loads/:uid', requireAdminKey, async (req, res) => {
 });
 
 const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => {
-  console.log(`Riteway Admin API listening on port ${PORT}`);
+app.use((_err, _req, res, _next) => {
+  if (res.headersSent) return res.end();
+  res.status(400).json({ error: 'Invalid request' });
+});
+async function start() {
+  if (process.env.STAFF_RELEASE_PLAN) {
+    const {provision} = require('./provision');
+    await provision(admin.auth(), process.env.STAFF_RELEASE_PLAN, FB_PROJECT_ID);
+  }
+  app.listen(PORT, () => {
+    console.log(`Riteway Admin API listening on port ${PORT}`);
+  });
+}
+start().catch(() => {
+  console.error('Unable to verify release configuration. No new service started.');
+  process.exit(1);
 });
