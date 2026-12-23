@@ -224,6 +224,14 @@ async function start() {
   app.listen(PORT, () => {
     console.log(`Riteway Admin API listening on port ${PORT}`);
   });
+  const task = process.env.TICKET_MAINTENANCE;
+  if (task) {
+    const {runTicketMaintenance} = require('./ticket-maintenance');
+    runTicketMaintenance(admin, FB_PROJECT_ID, task).catch(err => {
+      const code = Number(err?.code);
+      console.error('Ticket maintenance stopped. Review before retrying.', [401,403,404,412].includes(code) ? code : '');
+    });
+  }
 }
 start().catch(() => {
   console.error('Unable to verify release configuration. No new service started.');
